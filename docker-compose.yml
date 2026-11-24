@@ -1,0 +1,13 @@
+services:
+  upstream:
+    image: nginx:alpine
+    restart: unless-stopped
+
+  chaos-gate:
+    build: .
+    ports:
+      - "3000:3000"
+    depends_on:
+      - upstream
+    command: ["--upstream", "http://upstream:80", "--listen", "0.0.0.0:3000"]
+    restart: unless-stopped
