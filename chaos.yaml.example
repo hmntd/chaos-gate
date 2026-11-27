@@ -1,0 +1,19 @@
+# Declarative chaos-gate configuration (rename to chaos.yaml in your project root)
+slo:
+  max_error_rate: 0.05
+  max_p95_ms: 500
+  min_requests: 5
+  window_secs: 10
+
+flags:
+  - key: new-checkout-v2
+    enabled: true
+    rollout_percentage: 50
+    target_key: x-user-id
+
+chaos_rules:
+  - route_prefix: /api/checkout
+    fixed_delay_ms: 150
+    jitter_range_ms: [10, 50]
+    http_status_override: 503
+    failure_rate: 0.1

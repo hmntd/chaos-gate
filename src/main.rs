@@ -1,145 +1,54 @@
-use std::net::SocketAddr;
-
-use axum::body::Body;
-use axum::http::Request;
-use clap::{Parser, Subcommand};
-use http_body_util::BodyExt;
+use clap::Parser;
 
 use chaos_gate::app::build_router;
-use chaos_gate::config::{ChaosRule, FeatureFlag, GatewayConfig};
-use chaos_gate::demo::start_demo_upstream;
-use chaos_gate::slo::{SloPolicy, spawn_slo_ticker};
-use chaos_gate::state::{AppState, create_client};
+use chaos_gate::ci_scan::{parse_duration, run_ci_scan};
+use chaos_gate::cli::{Cli, Commands, DemoAction, load_initial_config, send_demo_command};
+use chaos_gate::slo::spawn_slo_ticker;
+use chaos_gate::state::AppState;
 use chaos_gate::storage::Storage;
-
-#[derive(Parser, Debug)]
-#[command(
-    name = "chaos-gate",
-    about = "Edge-cached feature flag and chaos proxy"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Commands>,
-
-    /// Upstream target base URL (e.g. http://127.0.0.1:8080)
-    #[arg(long, default_value = "http://127.0.0.1:8080")]
-    upstream: String,
-
-    /// Address to listen on
-    #[arg(long, default_value = "0.0.0.0:3000")]
-    listen: SocketAddr,
-
-    /// Spin up a built-in mock upstream and generate realistic demo traffic
-    #[arg(long, default_value_t = false)]
-    demo: bool,
-}
-
-#[derive(Subcommand, Debug)]
-enum Commands {
-    /// Control demo traffic on a running chaos-gate instance
-    Demo {
-        #[command(subcommand)]
-        action: DemoAction,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum DemoAction {
-    /// Start demo traffic generation on a running instance
-    Start {
-        /// Base URL of the running chaos-gate instance
-        #[arg(long, default_value = "http://127.0.0.1:3000")]
-        url: String,
-    },
-    /// Stop demo traffic generation on a running instance
-    Stop {
-        /// Base URL of the running chaos-gate instance
-        #[arg(long, default_value = "http://127.0.0.1:3000")]
-        url: String,
-    },
-}
-
-async fn send_demo_command(base_url: &str, action: &str) {
-    let client = create_client();
-    let target = format!(
-        "{}/_chaos/api/demo/{}",
-        base_url.trim_end_matches('/'),
-        action
-    );
-    let req = Request::builder()
-        .method("POST")
-        .uri(&target)
-        .body(Body::empty())
-        .expect("invalid target URL");
-
-    match client.request(req).await {
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp
-                .into_body()
-                .collect()
-                .await
-                .map(|b| String::from_utf8_lossy(&b.to_bytes()).to_string())
-                .unwrap_or_default();
-            println!("{status}: {body}");
-        }
-        Err(err) => {
-            eprintln!("failed to reach {target}: {err}");
-            std::process::exit(1);
-        }
-    }
-}
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
 
     if let Some(Commands::Demo { action }) = cli.command {
-        match action {
-            DemoAction::Start { url } => send_demo_command(&url, "start").await,
-            DemoAction::Stop { url } => send_demo_command(&url, "stop").await,
+        let res = match action {
+            DemoAction::Start { url, token } => send_demo_command(&url, "start", token).await,
+            DemoAction::Stop { url, token } => send_demo_command(&url, "stop", token).await,
+        };
+        if let Err(err) = res {
+            eprintln!("{err}");
+            std::process::exit(1);
         }
         return;
     }
 
-    let storage = Storage::open("chaos-gate.db").expect("failed to open chaos-gate.db");
-
-    let upstream = if cli.demo {
-        let demo_addr = start_demo_upstream().await;
-        format!("http://{demo_addr}")
-    } else {
-        cli.upstream.clone()
-    };
-
-    let initial_config = storage.latest_config().unwrap_or_else(|| {
-        if cli.demo {
-            GatewayConfig {
-                flags: vec![FeatureFlag {
-                    key: "new-checkout-v2".to_string(),
-                    enabled: true,
-                    rollout_percentage: 50.0,
-                    target_key: None,
-                }],
-                chaos_rules: vec![ChaosRule {
-                    route_prefix: "/api/checkout".to_string(),
-                    fixed_delay_ms: 150,
-                    jitter_range_ms: (10, 50),
-                    http_status_override: None,
-                    failure_rate: 0.0,
-                }],
-            }
-        } else {
-            GatewayConfig::default()
+    let scan_duration = cli.ci_scan.as_deref().map(|raw| match parse_duration(raw) {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("invalid --ci-scan value: {err}");
+            std::process::exit(2);
         }
     });
 
-    let state = AppState::with_storage(
-        upstream.clone(),
-        initial_config,
-        SloPolicy::default(),
-        storage,
-    );
-    let _slo_handle = spawn_slo_ticker(state.clone());
+    let db_path = cli.resolve_db_path();
+    let admin_token = cli.resolve_admin_token();
+    let storage = Storage::open(&db_path)
+        .await
+        .expect("failed to open sqlite database");
+
+    let (initial_config, initial_slo) =
+        match load_initial_config(cli.config.as_deref(), cli.demo, &storage).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        };
+
+    let state = AppState::with_storage(cli.upstream.clone(), initial_config, initial_slo, storage)
+        .with_admin_token(admin_token);
+    let slo_handle = spawn_slo_ticker(state.clone());
 
     let listener = tokio::net::TcpListener::bind(cli.listen)
         .await
@@ -148,20 +57,64 @@ async fn main() {
     let _ = state.listen_addr.set(local_addr);
 
     if cli.demo {
-        state.demo.start(local_addr).await;
+        state.demo.start(&state, local_addr, true).await;
         println!(
-            "chaos-gate [DEMO MODE] listening on http://{} -> mock upstream {}",
-            local_addr, upstream
+            "chaos-gate [DEMO MODE] listening on http://{} -> mock upstream {} (db: {})",
+            local_addr,
+            state.current_upstream(),
+            db_path
         );
         println!("Open dashboard at http://{}/_chaos", local_addr);
     } else {
         println!(
-            "chaos-gate listening on {} -> upstream {}",
-            local_addr, upstream
+            "chaos-gate listening on {} -> upstream {} (db: {})",
+            local_addr,
+            state.current_upstream(),
+            db_path
         );
     }
+    if state.admin_token.is_some() {
+        println!("Admin token auth enabled for /_chaos/api/*");
+    }
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
+
+    if let Some(duration) = scan_duration {
+        println!(
+            "Running headless --ci-scan for {:.1}s...",
+            duration.as_secs_f64()
+        );
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let report = run_ci_scan(state.clone(), duration).await;
+        state.demo.stop(&state).await;
+        slo_handle.abort();
+        server_handle.abort();
+
+        if let Err(err) = report.write_files(Some(&cli.report_json), Some(&cli.report_md)) {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+
+        println!("{}", report.to_markdown());
+        println!(
+            "Reports written to {} and {}",
+            cli.report_json.display(),
+            cli.report_md.display()
+        );
+
+        if !report.passed {
+            eprintln!(
+                "CI scan FAILED: {} SLO trip(s) recorded.",
+                report.trips.len()
+            );
+            std::process::exit(1);
+        }
+        return;
+    }
+
     axum::serve(listener, app)
         .await
         .expect("server exited with error");

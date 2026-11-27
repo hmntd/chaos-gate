@@ -17,16 +17,16 @@ pub async fn serve_ui(uri: Uri) -> impl IntoResponse {
 
     let target = if path.is_empty() { "index.html" } else { path };
 
-    let asset = UiAssets::get(target).or_else(|| UiAssets::get("index.html"));
-    match asset {
-        Some(file) => {
-            let mime = mime_for_path(target);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, mime)
-                .body(Body::from(file.data.into_owned()))
-                .unwrap()
-        }
+    let resolved = UiAssets::get(target)
+        .map(|file| (file, mime_for_path(target)))
+        .or_else(|| UiAssets::get("index.html").map(|file| (file, "text/html; charset=utf-8")));
+
+    match resolved {
+        Some((file, mime)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .body(Body::from(file.data.into_owned()))
+            .unwrap(),
         None => Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Body::from("UI asset not found"))

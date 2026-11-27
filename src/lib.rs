@@ -1,7 +1,11 @@
 pub mod api;
 pub mod app;
+pub mod ci_scan;
+pub mod cli;
 pub mod config;
 pub mod demo;
+pub mod entities;
+pub mod ofrep;
 pub mod proxy;
 pub mod slo;
 pub mod state;

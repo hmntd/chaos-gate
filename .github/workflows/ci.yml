@@ -28,6 +28,9 @@ jobs:
         working-directory: ui
         run: npm ci && npm run build
 
+      - name: Type-check TypeScript SDK
+        run: ./ui/node_modules/.bin/tsc -p sdk/tsconfig.json --noEmit
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

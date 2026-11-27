@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,36 +10,99 @@ use rand::Rng;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::state::create_client;
+use crate::api::{DemoStatus, GatewayEvent};
+use crate::state::{AppState, create_client};
+
+struct DemoSession {
+    traffic_handle: JoinHandle<()>,
+    upstream_handle: Option<JoinHandle<()>>,
+    previous_upstream: Option<String>,
+}
 
 #[derive(Clone, Default)]
 pub struct DemoController {
-    handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    session: Arc<Mutex<Option<DemoSession>>>,
 }
 
 impl DemoController {
-    pub async fn start(&self, proxy_addr: SocketAddr) -> bool {
-        let mut guard = self.handle.lock().await;
-        if let Some(h) = guard.as_ref()
-            && !h.is_finished()
+    pub async fn start(
+        &self,
+        state: &AppState,
+        proxy_addr: SocketAddr,
+        use_embedded_upstream: bool,
+    ) -> bool {
+        let mut guard = self.session.lock().await;
+        if let Some(s) = guard.as_ref()
+            && !s.traffic_handle.is_finished()
         {
             return true;
         }
-        *guard = Some(spawn_demo_traffic(proxy_addr));
+
+        let (upstream_handle, previous_upstream) = if use_embedded_upstream {
+            let prev = state.current_upstream();
+            let (demo_addr, handle) = start_demo_upstream().await;
+            state.set_upstream(format!("http://{demo_addr}"));
+            (Some(handle), Some(prev))
+        } else {
+            (None, None)
+        };
+
+        let target_addr = normalize_loopback(proxy_addr);
+        let traffic_handle = spawn_demo_traffic(target_addr);
+
+        *guard = Some(DemoSession {
+            traffic_handle,
+            upstream_handle,
+            previous_upstream,
+        });
+        drop(guard);
+
+        let _ = state
+            .events_tx
+            .send(GatewayEvent::DemoStatusChanged(DemoStatus {
+                running: true,
+            }));
         true
     }
 
-    pub async fn stop(&self) -> bool {
-        let mut guard = self.handle.lock().await;
-        if let Some(h) = guard.take() {
-            h.abort();
+    pub async fn stop(&self, state: &AppState) -> bool {
+        let mut guard = self.session.lock().await;
+        if let Some(session) = guard.take() {
+            session.traffic_handle.abort();
+            if let Some(h) = session.upstream_handle {
+                h.abort();
+            }
+            if let Some(prev) = session.previous_upstream {
+                state.set_upstream(prev);
+            }
         }
+        drop(guard);
+
+        let _ = state
+            .events_tx
+            .send(GatewayEvent::DemoStatusChanged(DemoStatus {
+                running: false,
+            }));
         false
     }
 
     pub async fn is_running(&self) -> bool {
-        let guard = self.handle.lock().await;
-        guard.as_ref().is_some_and(|h| !h.is_finished())
+        let guard = self.session.lock().await;
+        guard
+            .as_ref()
+            .is_some_and(|s| !s.traffic_handle.is_finished())
+    }
+}
+
+pub fn normalize_loopback(addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        let ip = match addr.ip() {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        SocketAddr::new(ip, addr.port())
+    } else {
+        addr
     }
 }
 
@@ -52,7 +115,7 @@ async fn demo_handler(route: &'static str, min_ms: u64, max_ms: u64) -> (StatusC
     )
 }
 
-pub async fn start_demo_upstream() -> SocketAddr {
+pub async fn start_demo_upstream() -> (SocketAddr, JoinHandle<()>) {
     let app = Router::new()
         .route("/api/auth", get(|| demo_handler("/api/auth", 8, 25)))
         .route(
@@ -65,13 +128,13 @@ pub async fn start_demo_upstream() -> SocketAddr {
         .await
         .expect("failed to bind demo upstream");
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    addr
+    (addr, handle)
 }
 
-pub fn spawn_demo_traffic(proxy_addr: SocketAddr) -> tokio::task::JoinHandle<()> {
+pub fn spawn_demo_traffic(proxy_addr: SocketAddr) -> JoinHandle<()> {
     tokio::spawn(async move {
         let client = create_client();
         let routes = ["/api/auth", "/api/checkout", "/api/search"];

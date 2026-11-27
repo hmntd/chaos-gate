@@ -9,5 +9,14 @@ services:
       - "3000:3000"
     depends_on:
       - upstream
+    environment:
+      - CHAOS_GATE_DB_PATH=/data/chaos-gate.db
+      # Optional: set CHAOS_GATE_ADMIN_TOKEN=your-secret to protect /_chaos/api/*
+      - CHAOS_GATE_ADMIN_TOKEN=${CHAOS_GATE_ADMIN_TOKEN:-}
+    volumes:
+      - chaos-gate-data:/data
     command: ["--upstream", "http://upstream:80", "--listen", "0.0.0.0:3000"]
     restart: unless-stopped
+
+volumes:
+  chaos-gate-data:

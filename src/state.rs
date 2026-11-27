@@ -17,30 +17,33 @@ use crate::storage::Storage;
 #[derive(Clone)]
 pub struct AppState {
     pub client: Client<HttpConnector, Body>,
-    pub upstream: Arc<String>,
+    pub upstream: Arc<ArcSwap<String>>,
     pub config: Arc<ArcSwap<GatewayConfig>>,
     pub slo: Arc<SloMonitor>,
     pub storage: Storage,
     pub events_tx: broadcast::Sender<GatewayEvent>,
     pub demo: DemoController,
     pub listen_addr: Arc<OnceLock<SocketAddr>>,
+    pub admin_token: Option<Arc<String>>,
 }
 
 impl AppState {
-    pub fn new(upstream: impl Into<String>) -> Self {
-        Self::with_config(upstream, GatewayConfig::default())
+    pub async fn new(upstream: impl Into<String>) -> Self {
+        Self::with_config(upstream, GatewayConfig::default()).await
     }
 
-    pub fn with_config(upstream: impl Into<String>, config: GatewayConfig) -> Self {
-        Self::with_config_and_slo(upstream, config, SloPolicy::default())
+    pub async fn with_config(upstream: impl Into<String>, config: GatewayConfig) -> Self {
+        Self::with_config_and_slo(upstream, config, SloPolicy::default()).await
     }
 
-    pub fn with_config_and_slo(
+    pub async fn with_config_and_slo(
         upstream: impl Into<String>,
         config: GatewayConfig,
         slo_policy: SloPolicy,
     ) -> Self {
-        let storage = Storage::open_in_memory().expect("failed to open in-memory sqlite");
+        let storage = Storage::open_in_memory()
+            .await
+            .expect("failed to open in-memory sqlite");
         Self::with_storage(upstream, config, slo_policy, storage)
     }
 
@@ -50,22 +53,40 @@ impl AppState {
         slo_policy: SloPolicy,
         storage: Storage,
     ) -> Self {
-        let (events_tx, _) = broadcast::channel(128);
+        let (events_tx, _) = broadcast::channel(256);
         Self {
             client: create_client(),
-            upstream: Arc::new(upstream.into()),
+            upstream: Arc::new(ArcSwap::from_pointee(upstream.into())),
             config: Arc::new(ArcSwap::from_pointee(config)),
             slo: Arc::new(SloMonitor::new(slo_policy)),
             storage,
             events_tx,
             demo: DemoController::default(),
             listen_addr: Arc::new(OnceLock::new()),
+            admin_token: None,
         }
+    }
+
+    pub fn with_admin_token(mut self, token: Option<String>) -> Self {
+        self.admin_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(Arc::new);
+        self
     }
 
     /// Atomically swaps in a new `GatewayConfig` snapshot without blocking readers.
     pub fn update_config(&self, new_config: GatewayConfig) {
         self.config.store(Arc::new(new_config));
+    }
+
+    /// Atomically swaps the upstream base URL without blocking readers.
+    pub fn set_upstream(&self, upstream: impl Into<String>) {
+        self.upstream.store(Arc::new(upstream.into()));
+    }
+
+    pub fn current_upstream(&self) -> String {
+        self.upstream.load().as_ref().clone()
     }
 }
 

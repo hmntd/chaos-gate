@@ -31,7 +31,7 @@ async fn start_mock_upstream() -> SocketAddr {
 }
 
 async fn start_proxy(upstream_addr: SocketAddr) -> SocketAddr {
-    let state = AppState::new(format!("http://{upstream_addr}"));
+    let state = AppState::new(format!("http://{upstream_addr}")).await;
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
